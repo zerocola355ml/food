@@ -1,0 +1,6 @@
+# Python Virtual Environments
+venv/
+.env
+.idea/
+pycache/*.pyc
+foodenv/
