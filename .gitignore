@@ -1,6 +1,33 @@
-# Python Virtual Environments
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 venv/
-.env
-.idea/
-pycache/*.pyc
 foodenv/
+.env
+
+# IDEs
+.idea/
+.vscode/
+.cursor/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Medical Data & Images - DO NOT COMMIT
+data/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.JPG
+*.PNG
+!test.jpg
+
+# Model Weights & Training
+checkpoints/
+runs/
+*.pth
+*.pt
+labels.json
