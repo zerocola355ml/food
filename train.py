@@ -50,13 +50,14 @@ class StoolDataset(Dataset):
         self.apply_segmentation = apply_segmentation
         self.segmentation_model_size = segmentation_model_size
         self.segmentation_confidence = segmentation_confidence
+        self._cache = {}  # 세그멘테이션 결과 캐시
         
         # 이미지 파일 찾기
         image_extensions = {'.jpg', '.jpeg', '.png', '.webp', '.JPG', '.JPEG', '.PNG', '.WEBP'}
-        self.image_files = [
+        self.image_files = sorted([
             f for f in self.image_dir.iterdir()
             if f.is_file() and f.suffix in image_extensions
-        ]
+        ])
         
         # 레이블 로드
         self.labels = {}
@@ -66,7 +67,6 @@ class StoolDataset(Dataset):
         else:
             # 레이블 파일이 없으면 모든 이미지를 Type 4 (중간값)로 설정
             print(f"[WARNING] 레이블 파일이 없습니다. 모든 이미지를 Type 4로 설정합니다.")
-            print(f"         labels.json 파일을 생성하여 실제 레이블을 지정하세요.")
             for img_file in self.image_files:
                 self.labels[img_file.name] = 4
         
@@ -102,7 +102,7 @@ class StoolDataset(Dataset):
         else:
             self.transform = transform
         
-        print(f"데이터셋 로드: {len(self.image_files)}개 이미지")
+        print(f"데이터셋 로드: {len(self.image_files)}개 이미지 (Mode: {'Training' if is_training else 'Validation'})")
     
     def __len__(self):
         return len(self.image_files)
@@ -110,31 +110,38 @@ class StoolDataset(Dataset):
     def __getitem__(self, idx):
         image_file = self.image_files[idx]
         
-        # 이미지 로드
-        image = Image.open(image_file)
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        
-        # 세그멘테이션 적용 (배경 제거) - 추론 시와 동일한 전처리
-        if self.apply_segmentation:
-            try:
-                # 색상 기반 세그멘테이션 사용 (YOLO 없이)
-                image = segment_stool_region(
-                    image,
-                    model_path=None,
-                    model_size=self.segmentation_model_size,
-                    confidence_threshold=self.segmentation_confidence,
-                    fill_background="white",
-                    use_color_segmentation=True  # 색상 기반 세그멘테이션 사용
-                )
-            except Exception as e:
-                # 세그멘테이션 실패 시 원본 이미지 사용
-                print(f"Warning: Segmentation failed for {image_file.name}: {e}. Using original image.")
+        # 캐시된 이미지가 있으면 사용
+        if image_file.name in self._cache:
+            image = self._cache[image_file.name]
+        else:
+            # 이미지 로드
+            image = Image.open(image_file)
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            
+            # 세그멘테이션 적용 (배경 제거) - 처음 한 번만 수행
+            if self.apply_segmentation:
+                try:
+                    # 색상 기반 세그멘테이션 사용 (YOLO 없이)
+                    image = segment_stool_region(
+                        image,
+                        model_path=None,
+                        model_size=self.segmentation_model_size,
+                        confidence_threshold=self.segmentation_confidence,
+                        fill_background="white",
+                        use_color_segmentation=True
+                    )
+                except Exception as e:
+                    # 세그멘테이션 실패 시 원본 이미지 사용
+                    print(f"Warning: Segmentation failed for {image_file.name}: {e}. Using original image.")
+            
+            # 메모리 캐시에 저장 (다음 에포크부터는 이 과정을 건너뜀)
+            self._cache[image_file.name] = image
         
         # numpy array로 변환
         image_np = np.array(image)
         
-        # 변환 적용
+        # 변환 적용 (증강 등은 매번 다르게 적용될 수 있음)
         transformed = self.transform(image=image_np)
         image_tensor = transformed['image']
         
@@ -273,8 +280,28 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
     
-    # 데이터셋 로드
-    full_dataset = StoolDataset(
+    # 모든 이미지 파일 목록 가져오기 및 분할
+    image_dir = Path(args.data_dir)
+    image_extensions = {'.jpg', '.jpeg', '.png', '.webp', '.JPG', '.JPEG', '.PNG', '.WEBP'}
+    all_image_files = sorted([
+        f for f in image_dir.iterdir()
+        if f.is_file() and f.suffix in image_extensions
+    ])
+    
+    if not all_image_files:
+        print(f"Error: {args.data_dir}에 이미지가 없습니다.")
+        return
+
+    # 데이터 분할 (80% 학습, 20% 검증)
+    import random
+    random.seed(42)
+    random.shuffle(all_image_files)
+    train_count = int(0.8 * len(all_image_files))
+    train_files = all_image_files[:train_count]
+    val_files = all_image_files[train_count:]
+    
+    # 학습 데이터셋 로드
+    train_dataset = StoolDataset(
         image_dir=args.data_dir,
         labels_file=args.labels_file if Path(args.labels_file).exists() else None,
         is_training=True,
@@ -282,29 +309,24 @@ def main():
         segmentation_model_size=args.segmentation_model_size,
         segmentation_confidence=args.segmentation_confidence
     )
+    train_dataset.image_files = train_files
     
-    # 데이터 분할 (80% 학습, 20% 검증)
-    train_size = int(0.8 * len(full_dataset))
-    val_size = len(full_dataset) - train_size
-    train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
-    
-    # 검증 데이터셋은 증강 없이
-    val_dataset.dataset.is_training = False
-    val_dataset.dataset.transform = A.Compose([
-        A.Resize(224, 224),  # 모든 이미지를 224x224로 리사이즈
-        A.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-            max_pixel_value=255.0
-        ),
-        ToTensorV2()
-    ])
+    # 검증 데이터셋 로드 (별도 인스턴스로 생성하여 학습 데이터셋과의 상태 공유 방지)
+    val_dataset = StoolDataset(
+        image_dir=args.data_dir,
+        labels_file=args.labels_file if Path(args.labels_file).exists() else None,
+        is_training=False,
+        apply_segmentation=not args.no_segmentation,
+        segmentation_model_size=args.segmentation_model_size,
+        segmentation_confidence=args.segmentation_confidence
+    )
+    val_dataset.image_files = val_files
     
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=0,  # Windows에서는 0 권장
+        num_workers=0,  # Windows 안정성을 위해 0 유지하되, 캐싱으로 속도 향상
         pin_memory=True if device.type == 'cuda' else False
     )
     
